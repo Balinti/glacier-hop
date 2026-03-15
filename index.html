@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Glacier Hop - Free HTML5 Game</title>
+<meta name="description" content="Play Glacier Hop - Bounce between glaciers with one-tap jumps while controls flip unpredictably.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a1628">
+<meta property="og:title" content="Glacier Hop - Free HTML5 Game">
+<meta property="og:description" content="Bounce between glaciers with one-tap jumps while aurora waves flip gravity. How far can you go?">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://balinti.github.io/glacier-hop/">
+<meta property="og:image" content="https://balinti.github.io/glacier-hop/og.png">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: #070d1a;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    color: #e0eeff;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+  h1 {
+    font-size: 1.1rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #7dd4fc;
+    text-transform: uppercase;
+    margin: 6px 0 2px;
+    text-shadow: 0 0 12px #38bdf880;
+  }
+  #description {
+    font-size: 0.68rem;
+    color: #4a6a8a;
+    margin-bottom: 4px;
+    letter-spacing: 0.04em;
+  }
+  #wrap {
+    position: relative;
+    width: 100%;
+    max-width: 420px;
+    flex: 1 1 auto;
+    max-height: 750px;
+    display: flex;
+    align-items: stretch;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 12px;
+    cursor: pointer;
+  }
+  #howto {
+    font-size: 0.65rem;
+    color: #334a60;
+    margin: 4px 0 6px;
+    letter-spacing: 0.03em;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+<h1>Glacier Hop</h1>
+<div id="description">Tap to jump · Survive the Aurora flip</div>
+<div id="wrap">
+  <canvas id="gc"></canvas>
+</div>
+<div id="howto">Tap / Space / Enter to jump &nbsp;|&nbsp; Perfect landings build your multiplier</div>
+
+<script>
+(function(){
+'use strict';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+const W = 420, H = 750;
+const GROUND_Y = H - 90;
+const PLATFORM_H = 18;
+const PENGUIN_W = 24, PENGUIN_H = 32;
+const PENGUIN_X = 110;
+const GRAVITY = 1800;       // px/s²
+const JUMP_VEL = -620;
+const COYOTE_TIME = 0.1;
+const JUMP_BUFFER = 0.12;
+const AURORA_INTERVAL = 8;   // seconds between aurora events
+const AURORA_WARN = 1.0;     // seconds of warning before flip
+const FLIP_HOPS = 4;         // flipped gravity lasts for N hops
+const PERF_ZONE = 0.25;      // fraction of platform half-width for perfect
+const CRACK_START = 25;      // landing index when cracked platforms begin
+const CRACK_SHATTER = 0.6;
+const SCROLL_BASE = 160;
+const SCROLL_ACCEL = 0.8;    // px/s added per landing
+const SCROLL_MAX = 520;
+const PLATFORM_BASE_W = 120;
+const PLATFORM_MIN_W = 55;
+
+// ─── Canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('gc');
+const ctx = canvas.getContext('2d');
+let dpr = 1;
+
+function resize() {
+  const wrap = document.getElementById('wrap');
+  const rect = wrap.getBoundingClientRect();
+  dpr = window.devicePixelRatio || 1;
+  canvas.width = rect.width * dpr;
+  canvas.height = rect.height * dpr;
+  canvas.style.width = rect.width + 'px';
+  canvas.style.height = rect.height + 'px';
+  ctx.setTransform(dpr * rect.width / W, 0, 0, dpr * rect.height / H, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+// ─── State ────────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score, best, bestCombo;
+let hue;
+
+// Penguin
+let pX, pY, pVY, onGround, coyoteTimer, jumpBuffer, pAngle, squishY, squishTimer;
+let gravSign; // +1 normal, -1 flipped
+let flipHopsLeft;
+
+// Platforms
+let platforms;
+let scrollSpeed;
+let landingCount;
+
+// Aurora
+let auroraTimer;     // counts up; event fires at AURORA_INTERVAL
+let auroraPhase;     // 'none' | 'warn' | 'active' | 'cooldown'
+let auroraWarnTimer;
+let auroraBand;      // {y, alpha, dir}
+let pendingFlip;     // flip triggered at next jump
+
+// Particles
+let particles;
+let floatTexts;
+
+// Screen shake
+let shakeX, shakeY, shakeMag, shakeDecay;
+
+// Combo
+let combo, multiplier;
+
+// Cracked platform cooldown
+let crackedTimers; // Map platform -> timer
+
+// Colors
+function platformColor(p) {
+  const base = p.cracked ? 180 : 200;
+  const sat = p.cracked ? 30 : 60;
+  const lum = p.cracked ? 38 : 72;
+  return `hsl(${(hue + p.hueOff) % 360},${sat}%,${lum}%)`;
+}
+
+// ─── Init / Reset ─────────────────────────────────────────────────────────────
+function loadBest() {
+  best = parseInt(localStorage.getItem('gh_best') || '0');
+  bestCombo = parseInt(localStorage.getItem('gh_bestCombo') || '0');
+}
+function saveBest() {
+  if (score > best) { best = score; localStorage.setItem('gh_best', best); }
+  if (combo > bestCombo) { bestCombo = combo; localStorage.setItem('gh_bestCombo', bestCombo); }
+}
+
+function makePlatform(x, y, w, cracked) {
+  return { x, y, w, cracked: cracked || false, hueOff: Math.random()*60-30, shatterTimer: -1 };
+}
+
+function resetGame() {
+  score = 0;
+  hue = 200;
+  combo = 0;
+  multiplier = 1;
+  landingCount = 0;
+  scrollSpeed = SCROLL_BASE;
+  gravSign = 1;
+  flipHopsLeft = 0;
+  auroraTimer = 0;
+  auroraPhase = 'none';
+  auroraWarnTimer = 0;
+  auroraBand = null;
+  pendingFlip = false;
+  particles = [];
+  floatTexts = [];
+  crackedTimers = new Map();
+  shakeX = shakeY = 0;
+  shakeMag = 0;
+  shakeDecay = 0;
+  pAngle = 0;
+  squishY = 1;
+  squishTimer = 0;
+
+  const firstPlatY = GROUND_Y;
+  const firstPlatW = 160;
+  platforms = [
+    makePlatform(-10, firstPlatY, firstPlatW + 20, false),
+    makePlatform(200, GROUND_Y - 90, 130, false),
+    makePlatform(370, GROUND_Y - 50, 110, false),
+    makePlatform(530, GROUND_Y - 120, 100, false),
+  ];
+
+  pX = PENGUIN_X;
+  pY = firstPlatY - PENGUIN_H;
+  pVY = 0;
+  onGround = true;
+  coyoteTimer = 0;
+  jumpBuffer = 0;
+}
+
+// ─── Particle helpers ─────────────────────────────────────────────────────────
+function spawnParticles(x, y, count, col, speed, life) {
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const sp = speed * (0.5 + Math.random() * 0.5);
+    particles.push({
+      x, y,
+      vx: Math.cos(ang) * sp,
+      vy: Math.sin(ang) * sp,
+      life, maxLife: life,
+      col, r: 2 + Math.random() * 3,
+    });
+  }
+}
+
+function spawnLandingParticles(x, y, perfect) {
+  const count = perfect ? 18 : 8;
+  const col = perfect ? `hsl(${hue},90%,75%)` : `hsl(${hue},60%,80%)`;
+  spawnParticles(x, y, count, col, perfect ? 220 : 120, perfect ? 0.7 : 0.45);
+  // Ice shards
+  for (let i = 0; i < (perfect?6:3); i++) {
+    const ang = -Math.PI/2 + (Math.random()-0.5)*Math.PI;
+    particles.push({
+      x, y,
+      vx: Math.cos(ang)*(60+Math.random()*60),
+      vy: Math.sin(ang)*(80+Math.random()*80),
+      life: 0.5, maxLife: 0.5,
+      col: '#b0e8ff',
+      r: 1+Math.random()*2,
+      isRect: true, w: 3+Math.random()*5, h: 2,
+      rot: Math.random()*Math.PI, rotV: (Math.random()-0.5)*10,
+    });
+  }
+}
+
+function spawnShatterParticles(px, py, pw) {
+  for (let i = 0; i < 20; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    particles.push({
+      x: px + Math.random()*pw, y: py,
+      vx: (Math.random()-0.5)*300,
+      vy: -100 - Math.random()*200,
+      life: 0.8, maxLife: 0.8,
+      col: `hsl(${hue+180},40%,80%)`,
+      r: 3+Math.random()*4,
+      isRect: true, w: 6+Math.random()*8, h: 3,
+      rot: Math.random()*Math.PI, rotV: (Math.random()-0.5)*12,
+    });
+  }
+}
+
+function floatText(x, y, text, col) {
+  floatTexts.push({ x, y, text, col, life: 1.0, vy: -90 });
+}
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+function onInput() {
+  if (state === 'start') { state = 'playing'; resetGame(); return; }
+  if (state === 'gameover') { state = 'playing'; resetGame(); return; }
+  if (state === 'playing') {
+    jumpBuffer = JUMP_BUFFER;
+  }
+}
+
+document.getElementById('wrap').addEventListener('pointerdown', onInput);
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onInput(); }
+});
+
+// ─── Platform generation ───────────────────────────────────────────────────────
+function generatePlatform() {
+  const last = platforms[platforms.length - 1];
+  const gap = 80 + Math.random() * 100 + Math.min(landingCount, 30) * 1.5;
+  const x = last.x + last.w + gap;
+  const prevY = last.y;
+  const dy = (Math.random() - 0.5) * 160;
+  const y = Math.max(60, Math.min(GROUND_Y, prevY + dy));
+  const t = Math.min(landingCount / 80, 1);
+  const w = Math.max(PLATFORM_MIN_W, PLATFORM_BASE_W - landingCount * 0.6 + (Math.random() - 0.5) * 40);
+  const cracked = landingCount > CRACK_START && Math.random() < 0.35;
+  return makePlatform(x, y, w, cracked);
+}
+
+// ─── Jump logic ───────────────────────────────────────────────────────────────
+function doJump() {
+  // Consume pending flip
+  if (pendingFlip) {
+    gravSign = -gravSign;
+    flipHopsLeft = FLIP_HOPS;
+    pendingFlip = false;
+    floatText(pX, pY - 20, gravSign < 0 ? '⬆ FLIP!' : '⬇ FLIP!', '#a78bfa');
+    spawnParticles(pX, pY, 12, '#c4b5fd', 150, 0.4);
+  } else if (flipHopsLeft > 0) {
+    flipHopsLeft--;
+    if (flipHopsLeft === 0) {
+      // Restore gravity
+      gravSign = 1;
+      floatText(pX, pY - 20, 'RESTORED', '#7dd4fc');
+    }
+  }
+  pVY = JUMP_VEL * gravSign;
+  onGround = false;
+  coyoteTimer = 0;
+  jumpBuffer = 0;
+  squishY = 1.3;
+  squishTimer = 0.12;
+}
+
+// ─── Aurora schedule ──────────────────────────────────────────────────────────
+function updateAurora(dt) {
+  if (auroraPhase === 'none') {
+    auroraTimer += dt;
+    if (auroraTimer >= AURORA_INTERVAL) {
+      auroraTimer = 0;
+      auroraPhase = 'warn';
+      auroraWarnTimer = 0;
+      auroraBand = { y: -40, alpha: 0 };
+    }
+  } else if (auroraPhase === 'warn') {
+    auroraWarnTimer += dt;
+    // Band sweeps in from top
+    if (auroraBand) {
+      auroraBand.y = Math.min(H / 2 - 60, -40 + (H/2+50) * (auroraWarnTimer / AURORA_WARN));
+      auroraBand.alpha = Math.min(0.55, auroraWarnTimer / AURORA_WARN * 0.55);
+    }
+    if (auroraWarnTimer >= AURORA_WARN) {
+      auroraPhase = 'active';
+      pendingFlip = true;
+      // Rumble
+      shakeMag = 4; shakeDecay = 8;
+    }
+  } else if (auroraPhase === 'active') {
+    if (auroraBand) {
+      auroraBand.y += 300 * dt;
+      auroraBand.alpha = Math.max(0, auroraBand.alpha - dt * 0.7);
+    }
+    if (!pendingFlip && flipHopsLeft === 0) {
+      auroraPhase = 'cooldown';
+      auroraTimer = -2; // short cooldown before resetting
+    }
+    if (auroraBand && auroraBand.alpha <= 0) auroraBand = null;
+  } else if (auroraPhase === 'cooldown') {
+    auroraTimer += dt;
+    if (auroraTimer >= 0) {
+      auroraPhase = 'none';
+      auroraTimer = 0;
+    }
+  }
+}
+
+// ─── Collision / landing ──────────────────────────────────────────────────────
+function checkLanding(prevY, platform) {
+  // Player feet
+  const feetY = pY + PENGUIN_H;
+  const prevFeetY = prevY + PENGUIN_H;
+  const pLeft = pX - PENGUIN_W / 2;
+  const pRight = pX + PENGUIN_W / 2;
+  const platLeft = platform.x;
+  const platRight = platform.x + platform.w;
+  const platTop = platform.y;
+
+  if (gravSign > 0) {
+    if (prevFeetY <= platTop && feetY >= platTop) {
+      if (pRight > platLeft + 4 && pLeft < platRight - 4) {
+        return platTop;
+      }
+    }
+  } else {
+    // Flipped — land on bottom of platform
+    const platBot = platform.y + PLATFORM_H;
+    if (prevFeetY >= platBot && feetY <= platBot) {
+      if (pRight > platLeft + 4 && pLeft < platRight - 4) {
+        return platBot - PENGUIN_H;
+      }
+    }
+  }
+  return null;
+}
+
+function onLanding(platform, landY) {
+  pY = landY;
+  pVY = 0;
+  onGround = true;
+  coyoteTimer = COYOTE_TIME;
+  landingCount++;
+  squishY = 0.7;
+  squishTimer = 0.15;
+  shakeMag = Math.max(shakeMag, 2);
+  shakeDecay = 12;
+
+  // Perfect detection
+  const centerX = platform.x + platform.w / 2;
+  const halfW = platform.w / 2;
+  const off = Math.abs(pX - centerX) / halfW;
+  const perfect = off < PERF_ZONE;
+
+  score += perfect ? (2 * multiplier) : multiplier;
+  if (perfect) {
+    combo++;
+    multiplier = Math.min(8, 1 + Math.floor(combo / 3));
+    floatText(pX, pY - 30, 'PERFECT ×' + multiplier, `hsl(${hue},90%,70%)`);
+    spawnLandingParticles(pX, pY + PENGUIN_H, true);
+    shakeMag = 5; shakeDecay = 10;
+  } else {
+    combo = 0;
+    multiplier = 1;
+    spawnLandingParticles(pX, pY + PENGUIN_H, false);
+  }
+
+  // Cracked platform shatter
+  if (platform.cracked && platform.shatterTimer < 0) {
+    platform.shatterTimer = CRACK_SHATTER;
+  }
+
+  // Increase scroll speed
+  scrollSpeed = Math.min(SCROLL_MAX, scrollSpeed + SCROLL_ACCEL);
+  hue = (hue + 2) % 360;
+}
+
+// ─── Update ───────────────────────────────────────────────────────────────────
+let lastTime = 0;
+
+function update(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+
+  if (state !== 'playing') { requestAnimationFrame(update); draw(ts); return; }
+
+  updateAurora(dt);
+
+  // Screen shake
+  if (shakeMag > 0.1) {
+    shakeX = (Math.random() - 0.5) * shakeMag * 2;
+    shakeY = (Math.random() - 0.5) * shakeMag * 2;
+    shakeMag *= (1 - shakeDecay * dt);
+  } else { shakeX = shakeY = 0; shakeMag = 0; }
+
+  // Squish
+  if (squishTimer > 0) {
+    squishTimer -= dt;
+    const t = Math.max(0, squishTimer / 0.15);
+    squishY = 1 + (squishY - 1) * t;
+  } else { squishY = 1; }
+
+  // Jump buffer
+  if (jumpBuffer > 0) jumpBuffer -= dt;
+  if (coyoteTimer > 0) coyoteTimer -= dt;
+
+  // Coyote / buffer jump
+  if (jumpBuffer > 0 && (onGround || coyoteTimer > 0)) {
+    doJump();
+  }
+
+  // Gravity
+  pVY += GRAVITY * gravSign * dt;
+  const prevY = pY;
+  pY += pVY * dt;
+
+  // Rotation while airborne
+  if (!onGround) {
+    pAngle += (pVY > 0 ? 1 : -1) * 3 * dt * gravSign;
+  } else {
+    pAngle *= 0.7;
+  }
+
+  // Scroll platforms
+  for (const p of platforms) p.x -= scrollSpeed * dt;
+
+  // Check landings
+  onGround = false;
+  for (const p of platforms) {
+    if (p.shatterTimer === 0) continue; // shattered
+    const landY = checkLanding(prevY, p);
+    if (landY !== null) {
+      onLanding(p, landY);
+      break;
+    }
+  }
+
+  // Cracked timers
+  for (const p of platforms) {
+    if (p.shatterTimer > 0) {
+      p.shatterTimer -= dt;
+      if (p.shatterTimer <= 0) {
+        p.shatterTimer = 0; // mark shattered
+        spawnShatterParticles(p.x, p.y, p.w);
+        // If penguin was on it, kill
+        if (onGround && pY + PENGUIN_H >= p.y - 2 && pY + PENGUIN_H <= p.y + PLATFORM_H + 2
+            && pX > p.x && pX < p.x + p.w) {
+          onGround = false;
+          pVY = -200;
+        }
+      }
+    }
+  }
+
+  // Fall out of bounds — game over
+  if (pY > H + 50 || pY + PENGUIN_H < -50) {
+    saveBest();
+    state = 'gameover';
+  }
+
+  // Generate new platforms
+  while (platforms[platforms.length - 1].x + platforms[platforms.length - 1].w < W + 300) {
+    platforms.push(generatePlatform());
+  }
+  // Cleanup off-screen platforms
+  while (platforms.length > 20 && platforms[0].x + platforms[0].w < -200) platforms.shift();
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 200 * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  // Float texts
+  for (let i = floatTexts.length - 1; i >= 0; i--) {
+    const ft = floatTexts[i];
+    ft.y += ft.vy * dt;
+    ft.life -= dt;
+    if (ft.life <= 0) floatTexts.splice(i, 1);
+  }
+
+  draw(ts);
+  requestAnimationFrame(update);
+}
+
+// ─── Draw ─────────────────────────────────────────────────────────────────────
+function drawRoundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawBackground(ts) {
+  // Sky gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#020812');
+  g.addColorStop(0.5, '#07162a');
+  g.addColorStop(1, '#0a1f3a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  ctx.save();
+  const starSeed = 42;
+  for (let i = 0; i < 80; i++) {
+    const sx = ((i * 137.508 + starSeed) % W);
+    const sy = ((i * 97.3 + starSeed) % (H * 0.7));
+    const twinkle = 0.4 + 0.6 * Math.abs(Math.sin(ts * 0.0008 + i));
+    ctx.globalAlpha = twinkle * 0.7;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(sx, sy, 1.5, 1.5);
+  }
+  ctx.restore();
+
+  // Distant ice mountains silhouette
+  ctx.save();
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = '#1a3a5c';
+  ctx.beginPath();
+  ctx.moveTo(0, H);
+  const mts = [0,80,140,40,220,100,300,60,380,120,420];
+  for (let i = 0; i < mts.length-1; i+=2) {
+    ctx.lineTo(mts[i], GROUND_Y - mts[i+1]);
+    if (i + 2 < mts.length-1) ctx.lineTo(mts[i+1], GROUND_Y - mts[i+2]*0.3);
+  }
+  ctx.lineTo(W, H);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawAuroraBand(ts) {
+  if (!auroraBand) return;
+  const { y, alpha } = auroraBand;
+  ctx.save();
+  const bandH = 120;
+  const g = ctx.createLinearGradient(0, y, 0, y + bandH);
+  const c1 = `hsla(${(hue+120)%360},80%,65%,0)`;
+  const c2 = `hsla(${(hue+120)%360},80%,65%,${alpha})`;
+  const c3 = `hsla(${(hue+180)%360},70%,60%,${alpha*0.7})`;
+  g.addColorStop(0, c1);
+  g.addColorStop(0.4, c2);
+  g.addColorStop(0.7, c3);
+  g.addColorStop(1, c1);
+  ctx.fillStyle = g;
+  // Wavy band using sine displacement
+  ctx.beginPath();
+  ctx.moveTo(0, y);
+  for (let x = 0; x <= W; x += 8) {
+    const wave = Math.sin(x * 0.02 + ts * 0.003) * 12;
+    ctx.lineTo(x, y + wave);
+  }
+  ctx.lineTo(W, y + bandH);
+  for (let x = W; x >= 0; x -= 8) {
+    const wave = Math.sin(x * 0.02 + ts * 0.003 + 1) * 8;
+    ctx.lineTo(x, y + bandH + wave);
+  }
+  ctx.closePath();
+  ctx.fillStyle = g;
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawAuroraWarningRing(ts) {
+  if (auroraPhase !== 'warn') return;
+  const cx = PENGUIN_X, cy = pY + PENGUIN_H / 2;
+  const progress = auroraWarnTimer / AURORA_WARN;
+  const r = 28 + Math.sin(ts * 0.01) * 3;
+  ctx.save();
+  ctx.globalAlpha = 0.85;
+  // Ring
+  ctx.strokeStyle = `hsl(${(hue+150)%360},90%,70%)`;
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, -Math.PI/2, -Math.PI/2 + Math.PI*2*progress);
+  ctx.stroke();
+  // Glow
+  ctx.shadowColor = `hsl(${(hue+150)%360},90%,70%)`;
+  ctx.shadowBlur = 10;
+  ctx.stroke();
+  // Countdown number
+  const secs = Math.ceil(AURORA_WARN - auroraWarnTimer);
+  ctx.globalAlpha = 0.9;
+  ctx.font = 'bold 13px Segoe UI';
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(secs + '', cx, cy - r - 12);
+  ctx.restore();
+}
+
+function drawPlatform(p, ts) {
+  if (p.shatterTimer === 0) return; // shattered
+  const alpha = p.shatterTimer > 0 ? Math.max(0.1, p.shatterTimer / CRACK_SHATTER) : 1;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  const x = p.x, y = p.y, w = p.w, h = PLATFORM_H;
+  const r = 6;
+
+  // Shadow
+  ctx.shadowColor = 'rgba(0,80,160,0.4)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetY = 4;
+
+  // Body
+  const col = platformColor(p);
+  const grd = ctx.createLinearGradient(x, y, x, y + h);
+  grd.addColorStop(0, p.cracked ? '#aaccdd' : '#cceeff');
+  grd.addColorStop(1, col);
+  drawRoundRect(x, y, w, h, r);
+  ctx.fillStyle = grd;
+  ctx.fill();
+
+  // Outline
+  ctx.strokeStyle = p.cracked ? '#6699aa' : `hsl(${(hue + p.hueOff)%360},70%,85%)`;
+  ctx.lineWidth = 1.5;
+  ctx.shadowBlur = 0;
+  ctx.stroke();
+
+  // Cracked lines
+  if (p.cracked) {
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + w*0.3, y);
+    ctx.lineTo(x + w*0.45, y + h*0.6);
+    ctx.lineTo(x + w*0.35, y + h);
+    ctx.moveTo(x + w*0.6, y + 2);
+    ctx.lineTo(x + w*0.7, y + h*0.8);
+    ctx.stroke();
+  }
+
+  // Perfect stripe glow
+  const centerX = x + w / 2;
+  const halfPerfW = w * PERF_ZONE;
+  const pg = ctx.createLinearGradient(centerX - halfPerfW, y, centerX + halfPerfW, y);
+  const pulse = 0.15 + 0.12 * Math.sin(ts * 0.004);
+  pg.addColorStop(0, `rgba(255,255,255,0)`);
+  pg.addColorStop(0.5, `rgba(255,255,255,${pulse})`);
+  pg.addColorStop(1, `rgba(255,255,255,0)`);
+  drawRoundRect(centerX - halfPerfW, y, halfPerfW * 2, h, r);
+  ctx.fillStyle = pg;
+  ctx.fill();
+
+  // Shatter pulse
+  if (p.shatterTimer > 0) {
+    const t = 1 - p.shatterTimer / CRACK_SHATTER;
+    ctx.globalAlpha = alpha * t * 0.5;
+    ctx.strokeStyle = '#ff4400';
+    ctx.lineWidth = 2;
+    drawRoundRect(x-2, y-2, w+4, h+4, r+2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawPenguin(ts) {
+  const cx = pX, cy = pY + PENGUIN_H / 2;
+  ctx.save();
+  ctx.translate(cx + shakeX * 0.3, cy + shakeY * 0.3);
+  ctx.rotate(onGround ? 0 : pAngle * 0.15);
+  const sy = squishY;
+  const sx = 1 / sy;
+  ctx.scale(sx, sy);
+  // Flip if gravity inverted
+  if (gravSign < 0) ctx.scale(1, -1);
+
+  const hw = PENGUIN_W / 2, hh = PENGUIN_H / 2;
+
+  // Body (dark)
+  ctx.fillStyle = '#1a2a3a';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, hw, hh, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Belly (white)
+  ctx.fillStyle = '#e0f4ff';
+  ctx.beginPath();
+  ctx.ellipse(0, 2, hw * 0.55, hh * 0.65, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Eyes
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(-5, -5, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#111';
+  ctx.beginPath();
+  ctx.arc(-4, -5, 2, 0, Math.PI * 2);
+  ctx.fill();
+  // Glint
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(-3, -6, 1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Beak
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath();
+  ctx.moveTo(3, -3);
+  ctx.lineTo(12, -1);
+  ctx.lineTo(3, 1);
+  ctx.closePath();
+  ctx.fill();
+
+  // Feet
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath();
+  ctx.ellipse(-5, hh + 1, 5, 3, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(5, hh + 1, 5, 3, 0.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Flip indicator glow when gravity is flipped
+  if (gravSign < 0 || flipHopsLeft > 0) {
+    ctx.globalAlpha = 0.3 + 0.2 * Math.sin(ts * 0.01);
+    ctx.strokeStyle = `hsl(${(hue+180)%360},90%,70%)`;
+    ctx.lineWidth = 2;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, hw + 5, hh + 5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    const alpha = p.life / p.maxLife;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    if (p.isRect) {
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot + (1 - alpha) * 3);
+      ctx.fillStyle = p.col;
+      ctx.fillRect(-p.w/2, -p.h/2, p.w, p.h);
+    } else {
+      ctx.fillStyle = p.col;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r * alpha, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+function drawFloatTexts() {
+  for (const ft of floatTexts) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, ft.life * 2);
+    ctx.font = 'bold 14px Segoe UI';
+    ctx.fillStyle = ft.col;
+    ctx.textAlign = 'center';
+    ctx.shadowColor = ft.col;
+    ctx.shadowBlur = 8;
+    ctx.fillText(ft.text, ft.x, ft.y);
+    ctx.restore();
+  }
+}
+
+function drawHUD() {
+  // Score
+  ctx.save();
+  ctx.font = 'bold 26px Segoe UI';
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.shadowColor = `hsl(${hue},70%,70%)`;
+  ctx.shadowBlur = 12;
+  ctx.fillText(score, W / 2, 38);
+
+  // Best
+  ctx.font = '12px Segoe UI';
+  ctx.fillStyle = '#4a8aaa';
+  ctx.shadowBlur = 0;
+  ctx.fillText('BEST ' + best, W / 2, 56);
+
+  // Combo meter
+  if (combo > 1) {
+    const meterW = 100, meterH = 6;
+    const mx = (W - meterW) / 2;
+    const my = 66;
+    ctx.globalAlpha = 0.5;
+    ctx.fillStyle = '#1a3a5a';
+    drawRoundRect(mx, my, meterW, meterH, 3);
+    ctx.fill();
+    const fill = Math.min(1, (combo % 3) / 3);
+    ctx.globalAlpha = 1;
+    const cg = ctx.createLinearGradient(mx, my, mx + meterW, my);
+    cg.addColorStop(0, `hsl(${hue},80%,55%)`);
+    cg.addColorStop(1, `hsl(${(hue+60)%360},90%,65%)`);
+    ctx.fillStyle = cg;
+    drawRoundRect(mx, my, meterW * fill, meterH, 3);
+    ctx.fill();
+    ctx.font = 'bold 11px Segoe UI';
+    ctx.fillStyle = `hsl(${hue},90%,75%)`;
+    ctx.textAlign = 'center';
+    ctx.fillText('×' + multiplier + ' COMBO ' + combo, W/2, my + 18);
+  }
+
+  // Gravity state indicator
+  if (gravSign < 0 || flipHopsLeft > 0) {
+    ctx.font = 'bold 11px Segoe UI';
+    ctx.fillStyle = `hsl(${(hue+150)%360},90%,70%)`;
+    ctx.textAlign = 'right';
+    ctx.fillText('⬆ FLIP ×' + flipHopsLeft, W - 12, 38);
+  }
+
+  // Aurora warning indicator
+  if (auroraPhase === 'warn') {
+    ctx.globalAlpha = 0.8 + 0.2*Math.sin(Date.now()*0.01);
+    ctx.font = 'bold 12px Segoe UI';
+    ctx.fillStyle = `hsl(${(hue+120)%360},90%,70%)`;
+    ctx.textAlign = 'left';
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.shadowBlur = 8;
+    ctx.fillText('⚡ AURORA', 12, 38);
+  }
+
+  ctx.restore();
+}
+
+function drawOverlay(ts) {
+  // Semi-transparent overlay
+  ctx.save();
+  ctx.fillStyle = 'rgba(0,8,20,0.82)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+
+  if (state === 'start') {
+    // Title
+    ctx.font = 'bold 42px Segoe UI';
+    const tg = ctx.createLinearGradient(0, H*0.28, 0, H*0.38);
+    tg.addColorStop(0, '#7dd4fc');
+    tg.addColorStop(1, '#a78bfa');
+    ctx.fillStyle = tg;
+    ctx.shadowColor = '#38bdf8';
+    ctx.shadowBlur = 20;
+    ctx.fillText('GLACIER', W/2, H*0.3);
+    ctx.fillText('HOP', W/2, H*0.37);
+
+    ctx.shadowBlur = 0;
+    ctx.font = '15px Segoe UI';
+    ctx.fillStyle = '#7dd4fc';
+    ctx.fillText('Aurora Sync', W/2, H*0.43);
+
+    // Penguin preview
+    ctx.font = '64px serif';
+    ctx.fillText('🐧', W/2, H*0.55);
+
+    // Tap to start
+    const pulse = 0.7 + 0.3 * Math.sin(ts * 0.004);
+    ctx.globalAlpha = pulse;
+    ctx.font = 'bold 16px Segoe UI';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Tap to Start', W/2, H*0.72);
+    ctx.globalAlpha = 1;
+
+    // Instructions
+    ctx.font = '12px Segoe UI';
+    ctx.fillStyle = '#4a6a8a';
+    ctx.fillText('Land in the center stripe for PERFECT', W/2, H*0.8);
+    ctx.fillText('Aurora waves flip gravity — be ready!', W/2, H*0.84);
+
+  } else if (state === 'gameover') {
+    ctx.font = 'bold 34px Segoe UI';
+    ctx.fillStyle = '#f87171';
+    ctx.shadowColor = '#ef4444';
+    ctx.shadowBlur = 16;
+    ctx.fillText('GAME OVER', W/2, H*0.28);
+    ctx.shadowBlur = 0;
+
+    ctx.font = 'bold 52px Segoe UI';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(score, W/2, H*0.38);
+
+    ctx.font = '14px Segoe UI';
+    ctx.fillStyle = '#7dd4fc';
+    ctx.fillText('BEST: ' + best, W/2, H*0.46);
+    ctx.fillText('BEST COMBO: ' + bestCombo, W/2, H*0.51);
+
+    // Tap to retry
+    const pulse = 0.7 + 0.3 * Math.sin(ts * 0.005);
+    ctx.globalAlpha = pulse;
+    ctx.font = 'bold 16px Segoe UI';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('Tap to Retry', W/2, H*0.65);
+    ctx.globalAlpha = 1;
+
+    // Share button
+    if (score >= 30 || score === best) {
+      ctx.save();
+      const btnW = 180, btnH = 38;
+      const bx = W/2 - btnW/2, by = H*0.72;
+      const bg = ctx.createLinearGradient(bx, by, bx+btnW, by);
+      bg.addColorStop(0, '#1d4ed8');
+      bg.addColorStop(1, '#7c3aed');
+      drawRoundRect(bx, by, btnW, btnH, 10);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      ctx.font = 'bold 13px Segoe UI';
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.fillText('🔗 Challenge a Friend', W/2, by + 24);
+      ctx.restore();
+      // Store share button region for click detection (in logical coords)
+      window._shareBtn = { x: bx, y: by, w: btnW, h: btnH };
+    } else {
+      window._shareBtn = null;
+    }
+  }
+  ctx.restore();
+}
+
+// Share button hit detection
+document.getElementById('wrap').addEventListener('pointerdown', e => {
+  if (state !== 'gameover' || !window._shareBtn) return;
+  const wrap = document.getElementById('wrap');
+  const rect = wrap.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) / rect.width * W;
+  const sy = (e.clientY - rect.top) / rect.height * H;
+  const b = window._shareBtn;
+  if (sx >= b.x && sx <= b.x + b.w && sy >= b.y && sy <= b.y + b.h) {
+    doShare();
+    e.stopPropagation();
+  }
+}, true);
+
+function doShare() {
+  const text = `I scored ${score} in Glacier Hop! Can you beat me? 🐧❄️`;
+  const url = 'https://balinti.github.io/glacier-hop/';
+  if (navigator.share) {
+    navigator.share({ title: 'Glacier Hop', text, url }).catch(() => {});
+  } else {
+    navigator.clipboard.writeText(url + ' — ' + text).then(() => {
+      floatText(W/2, H*0.75, 'Link copied!', '#7dd4fc');
+    }).catch(() => {});
+  }
+}
+
+function draw(ts) {
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
+  drawBackground(ts);
+  drawAuroraBand(ts);
+
+  if (state === 'playing') {
+    for (const p of platforms) drawPlatform(p, ts);
+    drawParticles();
+    drawPenguin(ts);
+    drawFloatTexts();
+    drawAuroraWarningRing(ts);
+    drawHUD();
+  } else if (state === 'gameover') {
+    for (const p of platforms) drawPlatform(p, ts);
+    drawParticles();
+    drawPenguin(ts);
+    drawFloatTexts();
+    drawOverlay(ts);
+  } else {
+    drawOverlay(ts);
+  }
+
+  ctx.restore();
+}
+
+// ─── Boot ─────────────────────────────────────────────────────────────────────
+loadBest();
+resize();
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(update); });
+
+})();
+</script>
+</body>
+</html>
